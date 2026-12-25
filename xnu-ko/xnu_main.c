@@ -342,10 +342,19 @@ module_param(disk_medium, charp, 0444);
 static unsigned long ecid;
 module_param(ecid, ulong, 0444);
 
-/* the compressor's limit is in VM pages: 6 GB either way */
-static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
-static const char *cmdline_4k = " vm_compression_limit=1572864";
-static const char *cmdline_16k = " vm_compression_limit=393216 linux64_vm16k=1";
+/*
+ * The compressor's limit, of memory and swap files together, is in VM pages: 11 GB either way, the addresses its segments
+ * get, which is what the kernel's address space has left for it (a Mac with 8 GB of memory has 64 GB). The multiplier is how
+ * many times that it may hold in pages before they are compressed. With 6 GB and 1, XNU's choice up to 8 GB of memory, it was
+ * full at 4.8 GB, which compressed take little more than 1 GB: long before XNU would swap it killed processes for
+ * "vmcompressor space shortage" (the wallpaper's among them).
+ * launchd has spindump write a report of a shutdown that takes longer than the last argument's seconds, and waits for it. Its
+ * own 2 s is less than the services take here (3 to 5 s): each shutdown waited 8 to 19 s for a report that nothing was wrong.
+ */
+static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1 kern.compressor_pool_multiplier=4"
+    " launchd_shutdown_report_timeout=20";
+static const char *cmdline_4k = " vm_compression_limit=2883584";
+static const char *cmdline_16k = " vm_compression_limit=720896 linux64_vm16k=1";
 /* vm16k=1 (the default): XNU's VM pages are 16 KB, as on a Mac, over the host's 4 KB translation granule (XNU's
  * PAGE_RATIO 4): a quarter of the page faults of 4 KB pages; vm16k=0 gives 4 KB VM pages */
 static int vm16k = 1;
