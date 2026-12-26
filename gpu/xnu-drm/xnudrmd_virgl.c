@@ -6,11 +6,13 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
 #include <drm/drm.h>
@@ -67,6 +69,15 @@ int vg_init(void)
 	if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < want) {
 		rl.rlim_cur = rl.rlim_max < want ? rl.rlim_max : want;
 		setrlimit(RLIMIT_NOFILE, &rl);
+	}
+	/*
+	 * On low-RAM hosts (< 6 GiB Linux RAM, e.g. shared carve-out SBCs), cap the reported Venus heap so
+	 * guest Metal runtimes use smaller sub-allocator blocks and avoid speculative 64 MiB slabs per client.
+	 */
+	if (!getenv("VKR_HEAP_MEMORY_PERCENT")) {
+		struct sysinfo si;
+		if (!sysinfo(&si) && (uint64_t)si.totalram * si.mem_unit < (6ULL << 30))
+			setenv("VKR_HEAP_MEMORY_PERCENT", "25", 0);
 	}
 	r = virgl_renderer_init(&cbs, VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NO_VIRGL, &cbs);
 	if (r) { fprintf(stderr, "xnudrmd: virgl_renderer_init: %d\n", r); return -1; }
@@ -261,17 +272,27 @@ static uint64_t now_ns(void)
 	return t.tv_sec * 1000000000ull + t.tv_nsec;
 }
 
-/* No fence descriptor without the renderer's fence thread: poll. */
+/* No fence descriptor without the renderer's fence thread: poll with progressive backoff for low latency. */
 static int fence_wait(uint32_t c, struct fence *f, uint64_t ns)
 {
-	/* at most 50 ms per host call, by the clock: a usleep(100) takes half as long again */
-	uint64_t end = now_ns() + (ns > 50000000 ? 50000000 : ns);
+	/* at most 50 ms per host call, by the clock */
+	uint64_t start = now_ns();
+	uint64_t end = start + (ns > 50000000 ? 50000000 : ns);
+	unsigned polls = 0;
 
 	for (;;) {
 		virgl_renderer_context_poll(c);
 		if (f->state == 2) return 0;
-		if (now_ns() >= end) return -XNUDRM_ETIME;
-		usleep(100);
+		uint64_t now = now_ns();
+		if (now >= end) return -XNUDRM_ETIME;
+		if (++polls <= 16 && now - start < 30000)
+			sched_yield();
+		else if (now - start < 200000)
+			usleep(10);
+		else if (now - start < 2000000)
+			usleep(50);
+		else
+			usleep(100);
 	}
 }
 

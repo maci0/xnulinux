@@ -20,6 +20,8 @@
 #include "fki.h"
 #include "fki_internal.h"
 #include <linux/anon_inodes.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -31,6 +33,13 @@
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+#include <uapi/linux/magic.h>
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+MODULE_IMPORT_NS("DMA_BUF");
+#else
+MODULE_IMPORT_NS(DMA_BUF);
+#endif
 
 #define HC_MAX ((8UL << 20) + 4096)	/* largest request or reply: the DRM bridge's 8 MiB of payload and its header */
 #define HC_TIMEOUT (120 * HZ)		/* a service that does not answer: the call fails */
@@ -54,8 +63,15 @@ struct xnu_hostcall_foreign {
 #define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)	/* -> a file descriptor */
 #define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)	/* -> 1 while the host holds any of the pages */
 
-struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
+struct hc_pin {
+	struct list_head link;
+	unsigned long va, n;
+	struct page **pages;
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attach;
+};
 struct hc_file { struct mutex lock; struct list_head pins; };
+static struct miscdevice hc_dev;
 
 static DECLARE_WAIT_QUEUE_HEAD(hc_req_wait);
 static DECLARE_WAIT_QUEUE_HEAD(hc_done_wait);
@@ -287,38 +303,61 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 
 static void hc_pin_free(struct hc_pin *p)
 {
-	unpin_user_pages_dirty_lock(p->pages, p->n, true);	/* the foreign kernel wrote them through its own mappings */
-	kvfree(p->pages);
+	if (p->dmabuf) {
+		dma_buf_detach(p->dmabuf, p->attach);
+		dma_buf_put(p->dmabuf);
+	} else {
+		unpin_user_pages_dirty_lock(p->pages, p->n, true);	/* the foreign kernel wrote them through its own mappings */
+		kvfree(p->pages);
+	}
 	kfree(p);
 }
 
-/* 1 when any part of the range is a device mapping or not mapped at all (the pin then fails by itself) */
-static int hc_range_is_device(unsigned long va, unsigned long len)
+/*
+ * Check whether [va, va + len) is a device mapping (VM_IO | VM_PFNMAP).
+ * If it is backed by a dma-buf (e.g. DRM GEM BOs like msm/Turnip whose mmap sets VM_PFNMAP while still
+ * allowing shrinker eviction unless attached/pinned), return 2 with a held reference in *db_out.
+ * Returns 1 for non-dmabuf device mappings, 0 for normal page-backed memory.
+ */
+static int hc_range_kind(unsigned long va, unsigned long len, struct dma_buf **db_out)
 {
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	unsigned long at = va;
-	int dev = 0;
+	int kind = 0;
 
+	*db_out = NULL;
 	mmap_read_lock(mm);
 	while (at < va + len) {
 		vma = vma_lookup(mm, at);
 		if (!vma)
 			break;
 		if (vma->vm_flags & (VM_IO | VM_PFNMAP)) {
-			dev = 1;
+			if (at == va && vma->vm_end >= va + len && vma->vm_file &&
+			    file_inode(vma->vm_file)->i_sb->s_magic == DMA_BUF_MAGIC &&
+			    vma->vm_file->private_data) {
+				struct dma_buf *db = vma->vm_file->private_data;
+
+				get_dma_buf(db);
+				*db_out = db;
+				kind = 2;
+			} else {
+				kind = 1;
+			}
 			break;
 		}
 		at = vma->vm_end;
 	}
 	mmap_read_unlock(mm);
-	return dev;
+	return kind;
 }
 
 static long hc_pin(struct hc_file *hf, unsigned int cmd, struct xnu_hostcall_range __user *ua)
 {
 	struct xnu_hostcall_range a;
 	struct hc_pin *p, *found = NULL;
+	struct dma_buf *db = NULL;
+	int kind;
 	long got;
 
 	if (copy_from_user(&a, ua, sizeof(a)))
@@ -341,8 +380,38 @@ static long hc_pin(struct hc_file *hf, unsigned int cmd, struct xnu_hostcall_ran
 		return -EINVAL;
 	if (a.va + a.len < a.va)
 		return -EINVAL;
-	if (hc_range_is_device(a.va, a.len))
+	kind = hc_range_kind(a.va, a.len, &db);
+	if (kind == 1)
 		return -EOPNOTSUPP;
+	if (kind == 2) {
+		struct dma_buf_attachment *attach;
+
+		if (!hc_dev.this_device) {
+			dma_buf_put(db);
+			return -EOPNOTSUPP;
+		}
+		p = kzalloc(sizeof(*p), GFP_KERNEL);
+		if (!p) {
+			dma_buf_put(db);
+			return -ENOMEM;
+		}
+		attach = dma_buf_attach(db, hc_dev.this_device);
+		if (IS_ERR(attach)) {
+			long err = PTR_ERR(attach);
+
+			kfree(p);
+			dma_buf_put(db);
+			return err;
+		}
+		p->va = a.va;
+		p->n = a.len >> PAGE_SHIFT;
+		p->dmabuf = db;
+		p->attach = attach;
+		mutex_lock(&hf->lock);
+		list_add(&p->link, &hf->pins);
+		mutex_unlock(&hf->lock);
+		return 0;
+	}
 	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
@@ -545,7 +614,11 @@ static struct miscdevice hc_dev = {
 
 int fki_hostcall_init(void)
 {
-	return misc_register(&hc_dev);
+	int err = misc_register(&hc_dev);
+
+	if (!err && hc_dev.this_device)
+		dma_coerce_mask_and_coherent(hc_dev.this_device, DMA_BIT_MASK(64));
+	return err;
 }
 
 void fki_hostcall_exit(void)
