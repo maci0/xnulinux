@@ -19,7 +19,6 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
-#include <linux/anon_inodes.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/fs.h>
@@ -27,6 +26,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -438,9 +438,8 @@ static long hc_pin(struct hc_file *hf, unsigned int cmd, struct xnu_hostcall_ran
 
 struct hc_foreign { unsigned long n; struct page *pages[]; };
 
-static int hc_foreign_mmap(struct file *f, struct vm_area_struct *vma)
+static int hc_foreign_mmap_pages(struct hc_foreign *m, struct vm_area_struct *vma)
 {
-	struct hc_foreign *m = f->private_data;
 	unsigned long n = vma_pages(vma), i;
 	int err;
 
@@ -464,17 +463,50 @@ static void hc_foreign_free(struct hc_foreign *m)
 	kvfree(m);
 }
 
-static int hc_foreign_release(struct inode *i, struct file *f)
+static struct sg_table *hc_foreign_map_dma_buf(struct dma_buf_attachment *att, enum dma_data_direction dir)
 {
-	hc_foreign_free(f->private_data);
-	return 0;
+	struct hc_foreign *m = att->dmabuf->priv;
+	struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	int err;
+
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	err = sg_alloc_table_from_pages(sgt, m->pages, m->n, 0, (unsigned long)m->n << PAGE_SHIFT, GFP_KERNEL);
+	if (err) {
+		kfree(sgt);
+		return ERR_PTR(err);
+	}
+	err = dma_map_sgtable(att->dev, sgt, dir, 0);
+	if (err) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		return ERR_PTR(err);
+	}
+	return sgt;
 }
 
-static const struct file_operations hc_foreign_fops = {
-	.owner = THIS_MODULE,
-	.mmap = hc_foreign_mmap,
-	.release = hc_foreign_release,
-	.llseek = noop_llseek,
+static void hc_foreign_unmap_dma_buf(struct dma_buf_attachment *att, struct sg_table *sgt, enum dma_data_direction dir)
+{
+	dma_unmap_sgtable(att->dev, sgt, dir, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static int hc_foreign_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
+{
+	return hc_foreign_mmap_pages(dmabuf->priv, vma);
+}
+
+static void hc_foreign_dmabuf_release(struct dma_buf *dmabuf)
+{
+	hc_foreign_free(dmabuf->priv);
+}
+
+static const struct dma_buf_ops hc_foreign_dmabuf_ops = {
+	.map_dma_buf = hc_foreign_map_dma_buf,
+	.unmap_dma_buf = hc_foreign_unmap_dma_buf,
+	.mmap = hc_foreign_dmabuf_mmap,
+	.release = hc_foreign_dmabuf_release,
 };
 
 static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
@@ -482,6 +514,8 @@ static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
 	struct xnu_hostcall_foreign a;
 	struct xnu_hostcall_range r;
 	struct hc_foreign *m;
+	struct dma_buf *dmabuf;
+	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 	unsigned long i, k, n = 0;
 	long fd;
 
@@ -520,9 +554,20 @@ static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
 		hc_foreign_free(m);
 		return -EFAULT;
 	}
-	fd = anon_inode_getfd("xnu-foreign", &hc_foreign_fops, m, O_RDWR | O_CLOEXEC);
-	if (fd < 0)
+	exp_info.exp_name = "xnu-foreign";
+	exp_info.owner = THIS_MODULE;
+	exp_info.ops = &hc_foreign_dmabuf_ops;
+	exp_info.size = (size_t)n << PAGE_SHIFT;
+	exp_info.flags = O_RDWR | O_CLOEXEC;
+	exp_info.priv = m;
+	dmabuf = dma_buf_export(&exp_info);
+	if (IS_ERR(dmabuf)) {
 		hc_foreign_free(m);
+		return PTR_ERR(dmabuf);
+	}
+	fd = dma_buf_fd(dmabuf, O_CLOEXEC);
+	if (fd < 0)
+		dma_buf_put(dmabuf);
 	return fd;
 }
 

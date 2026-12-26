@@ -17,10 +17,9 @@ type so both worlds share matching MT_NORMAL attributes.
 
 ---
 
-diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -706,6 +706,32 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -713,6 +713,33 @@
     if (physical_dev->mem_type_spoof && alloc_info->memoryTypeIndex > 0)
        alloc_info->memoryTypeIndex--;
  

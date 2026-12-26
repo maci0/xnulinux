@@ -337,7 +337,7 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		if (id == VG_RES) { st = -ENOMEM; break; }
 		if ((fd = xnudrmd_foreign(rg, nr)) < 0) { st = fd; break; }
 		struct virgl_renderer_resource_import_blob_args b = {
-			.res_handle = id, .blob_mem = VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM, .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
+			.res_handle = id, .blob_mem = VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM, .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF,
 			.fd = fd, .size = size,
 		};
 		if ((r = virgl_renderer_resource_import_blob(&b))) { close(fd); st = vgerr(r); break; }
