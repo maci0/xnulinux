@@ -28,6 +28,9 @@ module_param(kmax, int, 0444);
 static int kcount;
 static int idle_max;	/* end the run after this many XNU idle rounds (0: never) */
 module_param(idle_max, int, 0444);
+static int idle_no_timer_ms = 15;	/* coalesce XNU's 1 ms EndOfAllTime idle sentinel on SMP (woken immediately by IPI) */
+module_param(idle_no_timer_ms, int, 0644);
+unsigned char xnu_has_hw_pac;
 static int quiet_console = 1;	/* drop the known high-volume console and kprintf lines (see quiet_line) */
 module_param(quiet_console, int, 0444);
 static int quiet_line(const char *l, unsigned n)
@@ -169,6 +172,7 @@ struct fb_ctl {			/* the start of XnuDisplay's FramebufferControl */
 	unsigned int want_width, want_height, want_density;	/* the host's */
 	unsigned int width, height;				/* XnuDisplay's */
 	unsigned int present_beat;				/* counted by a host program that shows the frames */
+	unsigned int frame_seq;					/* XnuDisplay's frame sequence (odd while copying, even when stable) */
 };
 #define FB_CTL_MAGIC 0x4d424658u	/* "XFBM" */
 #define FB_CTL_SIZE 0x40000ULL
@@ -1243,7 +1247,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		q->result = 0;
 		if (!in_file)		/* no input_in (or it did not open): no event will come, and XnuInput stops asking */
 			q->result = -19;
-		else if (q->len >= 8) {
+		else if (q->len >= 8 && in_off + 8 <= fki_file_size(in_file)) {
 			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
 			if (n > 0) { n &= ~7L; in_off += n; }
 			q->result = n;
@@ -1388,7 +1392,11 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		if (!a1)		/* a timer is due: only let Linux take its interrupts */
 			fki_yield();
 		else {			/* sleep until XNU's next timer, at most 20 ms (XNU's devices are polled from its timers) */
-			u64_t ns = a1 < 20000000ULL ? a1 : 20000000ULL;
+			u64_t ns = a1;
+			if (ns == 1000000ULL && cpus > 1 && idle_no_timer_ms > 1)
+				ns = (u64_t)idle_no_timer_ms * 1000000ULL;
+			if (ns > 20000000ULL)
+				ns = 20000000ULL;
 			fki_idle_until(fki_counter() + ns * fki_counter_frequency() / 1000000000ULL, ns,
 			    (const volatile unsigned int *)a2);
 		}
@@ -2004,10 +2012,11 @@ static int fb_fn(void *arg)
 	volatile struct fb_ctl *ctl = (volatile struct fb_ctl *)((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE);
 	struct fb_tail tail = { 0, 0, 0 };
 	unsigned int seen[3] = { 0, 0, 0 }, beat = ctl->present_beat, quiet_ms = 500;
+	unsigned int last_seq = 0, last_w = 0, last_h = 0, dumped = 0;
 	(void)arg;
 	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
-		unsigned int asked[3], width, height;
+		unsigned int asked[3], width, height, seq;
 
 		fki_msleep(fb_dump_ms);
 		if (!fb_mode_asked(asked))
@@ -2033,6 +2042,11 @@ static int fb_fn(void *arg)
 		height = ctl->height;
 		if (!width || !height || width > (unsigned int)FB_MAX_WIDTH || height > (unsigned int)FB_MAX_HEIGHT)
 			continue;	/* between two modes */
+		seq = ctl->frame_seq;
+		if (seq & 1)
+			continue;	/* XnuDisplay is mid-copy */
+		if (dumped && seq && seq == last_seq && width == last_w && height == last_h)
+			continue;	/* unchanged frame: avoid rewriting 4+ MiB while idle */
 		tail.seq++;
 		tail.width = width;
 		tail.height = height;
@@ -2042,6 +2056,7 @@ static int fb_fn(void *arg)
 		__sync_synchronize();
 		tail.seq++;
 		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
+		last_seq = seq; last_w = width; last_h = height; dumped = 1;
 	}
 	fki_file_close(f);
 	return 0;
@@ -2914,6 +2929,7 @@ static int run_m2b_el0(void)
 
 static void xnu_cleanup(void)
 {
+	fki_set_world_mm_hooks(0, 0);
 	for (int i = 0; i < XNU_MAX_CPUS; i++) {
 		if (cpu_hot[i].utcb) {
 			fki_utcb_destroy(cpu_hot[i].utcb);
@@ -2977,6 +2993,9 @@ static int __init xnu_init(void)
 		return -22;
 	}
 	el0_mode = !!(fki_caps() & FKI_CAP_EL0);
+	xnu_has_hw_pac = !!(fki_caps() & FKI_CAP_PAC);
+	if (!el0_mode)
+		fki_set_world_mm_hooks(xnu_mm_to_linux, xnu_mm_to_xnu);
 	logkv("xnu: FKI caps", fki_caps());
 	if (el0_mode && !(fki_caps() & FKI_CAP_PAC)) {
 		logs("xnu: EL0 mode requires FKI_CAP_PAC");

@@ -235,7 +235,14 @@ fki_u64 fki_phys_peek(fki_u64 pa);
  * it lets Linux run (IRQs and preemption on) for the I/O, copies through a Linux bounce buffer to or from buf
  * (with IRQs off again), and returns the bytes moved or a negative errno.
  */
+/*
+ * Optional world-MM hooks called immediately before and after Linux runs with IRQs/preemption enabled inside
+ * fki_linux_runs(): lets fast non-blocking upcalls skip TTBR0/TCR/TLB and FP/TLS switching completely.
+ */
+void fki_set_world_mm_hooks(void (*to_linux)(void), void (*to_xnu)(void));
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
+/* Current size of a host file in bytes (lockless i_size_read; callable with interrupts off). */
+fki_u64 fki_file_size(void *file);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 /*
  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
