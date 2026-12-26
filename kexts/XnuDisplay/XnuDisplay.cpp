@@ -217,8 +217,7 @@ public:
     IOReturn set_parameter(IOMFBParameterName, const unsigned long long *, unsigned int) override;
 
 private:
-    // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 240): the app's window shows 120 Hz (its gpu-0
-    // screen's refresh rate).
+    // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 1000): default 120 Hz.
     uint32_t fRefreshHz;
     // 114 dpi times the mode's density: WindowServer starts a mode of density 2 at 2x
     uint32_t widthMM() const {return static_cast<uint32_t>(fVideo.v_width * 286 / (1280 * fDensity));}
@@ -397,6 +396,7 @@ private:
     IOSurface *fShown;
     unsigned fRefreshLeft;
     unsigned fSwapInfoRead, fSwapInfoWrite;
+    uint64_t fLastSwapTime, fLastCopyTime;
 };
 // IOKit allocates a class's objects in one block of at most 16 KB, and 27.3's IOMobileFramebufferLegacy alone is 9 KB
 static_assert(sizeof(XnuDisplay) <= 16384, "XnuDisplay is larger than an IOKit object may be: allocate its tables apart");
@@ -425,7 +425,7 @@ bool XnuDisplay::start(IOService *provider)
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     fSeedFence = 1;
     PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
-    if (fRefreshHz < 30 || fRefreshHz > 240)
+    if (fRefreshHz < 30 || fRefreshHz > 1000)
         fRefreshHz = 120;
     if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
         IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
@@ -866,6 +866,8 @@ IOReturn XnuDisplay::swap_begin_gated()
         // flush the surface on screen once a second, a single command when the host scans it out.
         requestCopy(fShown, true);
     }
+    if (fFrames != frames)
+        fLastSwapTime = mach_absolute_time();
     if (at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         fStalled++;
     if (++fTicks % (10 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // about every 10 s while swaps arrive
@@ -905,10 +907,18 @@ IOReturn XnuDisplay::swap_begin_gated()
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
     }
+    uint32_t intervalUs = 1000000 / fRefreshHz;
+    if (fRefreshHz > 120 && fFrames == frames && !fRefreshLeft && !fReplugDue) {
+        uint64_t idleNs = 0;
+        if (fLastSwapTime)
+            absolutetime_to_nanoseconds(mach_absolute_time() - fLastSwapTime, &idleNs);
+        if (!fLastSwapTime || idleNs > 250000000ULL)
+            intervalUs = 16666;
+    }
     uint64_t period;
-    nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(intervalUs) * 1000ULL, &period);
     fVBLDue = mach_absolute_time() + period;
-    return fVBL->setTimeoutUS(1000000 / fRefreshHz);
+    return fVBL->setTimeoutUS(intervalUs);
 }
 
 // CoreAnimation asks swap_wait, without blocking, whether its last swaps are done before it composes the next frame
@@ -1262,11 +1272,19 @@ void XnuDisplay::copyLoop()
                 fGpuLate++;
         }
         const bool composite = under.surface && composites(surface, under);
-        if ((refresh ? !framePending(surface) : awaitFrame(surface)) &&
+        bool skipCpuCopy = false;
+        if (!composite && !fGpu.ready() && !fPresenter && !refresh && fLastCopyTime) {
+            uint64_t sinceCopyNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - fLastCopyTime, &sinceCopyNs);
+            if (sinceCopyNs < 16000000ULL)
+                skipCpuCopy = true;
+        }
+        if (!skipCpuCopy && (refresh ? !framePending(surface) : awaitFrame(surface)) &&
             (composite || (!scanOut(surface) && !(fPresenter && publish(surface))))) {
             publishScanout(true);
             copySurface(surface, refresh, composite ? &under : nullptr);
             publishScanout(false);
+            fLastCopyTime = mach_absolute_time();
         }
         reinterpret_cast<OSObject *>(surface)->release();
         if (under.surface)
@@ -1903,7 +1921,8 @@ bool XnuDisplay::createDisplayAttributes()
     at<uint32_t>(timingData, 48) = 14;
     at<uint32_t>(timingData, 52) = 3;
     at<uint32_t>(timingData, 56) = fRefreshHz << 16;
-    at<uint32_t>(timingData, 68) = hTotal * vTotal * fRefreshHz;   // pixel clock in Hz
+    uint64_t pixclk = static_cast<uint64_t>(hTotal) * vTotal * fRefreshHz;
+    at<uint32_t>(timingData, 68) = pixclk > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(pixclk);   // pixel clock in Hz
     OSObject *timing = ioavTimingWithData(timingData, 2, 4);
     const char *failed = "allocating the dictionaries or IOAV's color and timing elements";
     do {
