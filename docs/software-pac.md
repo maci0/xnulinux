@@ -28,30 +28,42 @@ Metal through `metal2vulkan` -> Darwin Venus (`libvulkan_virtio.dylib`) -> `XnuD
 host Turnip:
 
 1. Build `virglrenderer` with `WORKER=thread bash tools/dgx-spark/gpu/build-virglrenderer.sh`. `WORKER=thread` keeps all
-   macOS GPU contexts in one render server (~150 MB RSS instead of gigabytes across per-process workers), and
-   `gpu/venus/virglrenderer-patches/0003-vkr-arm64-cached-host-visible.patch` promotes Turnip's uncached write-combined
-   `HOST_VISIBLE` allocations to cached `HOST_COHERENT | HOST_CACHED` so ARM64 cache attributes match `XnuDrm`'s
-   cacheable mappings.
-2. `fki-ko/fki_hostcall.c` pins `VM_PFNMAP` `dma-buf` mappings via `dma_buf_attach()` so the host DRM shrinker (`msm`)
-   cannot evict pages while macOS still maps them.
+   macOS GPU contexts in one render server (~150 MB RSS instead of gigabytes across per-process workers). The Turnip
+   patches in `gpu/venus/virglrenderer-patches/` handle:
+   - `0003-vkr-arm64-cached-host-visible.patch`: promotes Turnip's uncached write-combined `HOST_VISIBLE` allocations to
+     cached `HOST_COHERENT | HOST_CACHED` so ARM64 cache attributes match `XnuDrm`'s cacheable mappings.
+   - `0004-vkr-dmabuf-host-pointer-import.patch`: bridges `VK_EXT_external_memory_host` through Turnip's
+     `VK_EXT_external_memory_dma_buf` so guest `IOSurface`s render zero-copy in place (`_iosurfaceInPlace = YES`).
+   - `0005-vkr-turnip-perf-raster-order-and-private-mem.patch`: hides `VK_{EXT,ARM}_rasterization_order_attachment_access`
+     on Turnip (preventing `metal2vulkan` from forcing Adreno GRAS `single_prim_mode` / `FLUSH_PER_OVERLAP` on every
+     normal 3D draw, ~2× faster rasterization) and keeps `DEVICE_LOCAL` on spoofed memory type 1 so
+     `MTLStorageModePrivate` textures/buffers allocate in fast un-snooped WC memory (`type 0`) without DMA-BUF export.
+2. `fki-ko/fki_hostcall.c` exports `XNU_HOSTCALL_FOREIGN` guest pages as real Linux `dma-buf`s and pins `VM_PFNMAP`
+   `dma-buf` mappings via `dma_buf_attach()` so the host DRM shrinker (`msm`) cannot evict pages while macOS still maps
+   them.
 3. On hosts with less than 6 GiB of Linux RAM, `xnudrmd` defaults `VKR_HEAP_MEMORY_PERCENT=25` so `metal2vulkan` uses
    its small-heap allocator (keeping desktop GEM residency around ~100–260 MB instead of exhausting host RAM).
 
 ### Side-by-side 3D benchmark (Radxa Dragon Q6A, Adreno 643L)
 
 Identical 1280×800 RGBA8 + Depth32F scene (58,496 triangles: torus knot, 8 spheres, procedural checkerboard floor,
-3-point Blinn-Phong + rim lighting + fog; pixel diff between native Vulkan and hosted Metal: `mean=0.00/255, max=1`):
+3-point Blinn-Phong + rim lighting + fog; pixel diff between native Vulkan and hosted Metal: `mean=0.0000/255, max=1`):
 
 ![3D benchmark: Native Linux Vulkan vs Hosted macOS 27.3 Metal on Adreno 643L](images/adreno-3d-benchmark.png)
 
 | Workload | Lavapipe CPU (macOS) | Adreno 643L Venus (macOS) | Native Linux Vulkan (Turnip) |
 |---|---|---|---|
-| 3D scene (1280×800, 58.5K tris, sync) | 13.25 fps (75.5 ms, 138.7 ms CPU/frame) | **283.9 fps** (3.52 ms, 1.98 ms CPU/frame*) | 771.2 fps (1.30 ms, 0.24 ms CPU/frame) |
-| 3D scene (3× pipelined) | — | **353.0 fps** (2.83 ms, 20.65 MTri/s) | — |
+| 3D scene (1280×800, 58.5K tris, 6× pipelined, fast-pow) | — | **871.3 fps** (1.15 ms, 50.97 MTri/s) | **1002.8 fps** (1.00 ms, 58.66 MTri/s) |
+| 3D scene (1280×800, 58.5K tris, 6× pipelined, original `pow()`) | — | **677.7–734.9 fps** (1.36–1.48 ms, 39.6–43.0 MTri/s) | — |
+| 3D scene (1280×800, 58.5K tris, sync 1×) | 13.25 fps (75.5 ms, 138.7 ms CPU/frame) | **283.9 fps** (3.52 ms, 1.98 ms CPU/frame*) | **782.0 fps** (1.28 ms, 0.23 ms CPU/frame) |
 | Metal shader suite (`fill`, 1280×800) | 2899 ms (5.56 s guest CPU) | **663 ms** (**0.66 s** guest CPU, −88.1%) | — |
 | Mission Control 4× (`WindowServer`) | 4–6 fps, 97–346 ms wait (+15.13 s CPU) | **58 fps**, **5.7 ms** wait (+5.58 s CPU) | — |
 
 \* With `VN_BUSY_WAIT_US=0` (disabling Venus's userspace spin before sleeping; default `VN_BUSY_WAIT_US=25` uses 3.68 ms CPU/frame).
+Pipelined hosted Metal uses `MTLStorageModePrivate` color/vertex/index resources and `MTLStorageModeMemoryless` depth;
+both shaders render pixel-identically to native Vulkan (`mean=0.0000/255, max=1`, 0 pixels `> 1`). With 8 render passes
+per command buffer, pure hosted GPU throughput reaches **906.0 fps** (`1.10 ms/pass`, **90.3%** of pipelined native
+Turnip).
 
 ## Host and hypervisor overhead reductions
 
