@@ -78,13 +78,25 @@ Turnip).
   (dropping idle `xnu-fb` CPU from 1.4% to 0.0%); placing `fb_dump`, `input_in`, and `keystore` on `/dev/shm` and
   pinning `qemu-nbd` and `xnudrmd` to the Linux Cortex-A55 cluster eliminates SD-card and CPU contention with XNU.
 
-## Native ARM64 Steam for macOS
+## Native ARM64 Steam, 3D Games, and NxNative
 
-Valve's public `steam.dmg` installer stub is x86_64-only, while the current macOS Steam client and its Chromium Embedded
-Framework (`Steam Helper`) are Universal (`arm64` + `x86_64`) and signed by Valve (`MXGJJ98X76`). Extracting
-`SteamMacBootstrapper.tar.gz` from the `appdmg_osx` package in Valve's official `steam_client_osx` manifest installs the
-native ARM64 `Steam.app` directly into `/Applications` without Rosetta 2; its GPU process renders through
-`libvulkan_virtio.dylib` on the Adreno 643L.
+- **Steam (`Steam.app`):** Valve's public `steam.dmg` installer stub is x86_64-only, while the current macOS Steam
+  client and its Chromium Embedded Framework (`Steam Helper`) are Universal (`arm64` + `x86_64`) and signed by Valve
+  (`MXGJJ98X76`). Extracting `SteamMacBootstrapper.tar.gz` from the `appdmg_osx` package in Valve's official
+  `steam_client_osx` manifest installs the native ARM64 `Steam.app` directly into `/Applications` without Rosetta 2;
+  its GPU process renders through `libvulkan_virtio.dylib` on the Adreno 643L.
+- **SuperTuxKart 1.5 (`SuperTuxKart.app`):** runs live 8-kart 3D races (Gran Paradiso Island, `1280×671` windowed) via
+  Vulkan → MoltenVK → Metal → `metal2vulkan` → Venus → Turnip Adreno 643L at **83.9 fps average** over 2,402 frames
+  (`50.5 fps` on cold shader compile).
+- **NxNative (`NxNative.app`):** launches cleanly in native SwiftUI on Adreno 643L and unpacks its bundled build
+  scripts (`gui-v1.0.202612261233`); building Switch / Switch 2 dumps locally requires full Xcode 27+ with
+  `MetalToolchain` and sufficient disk space, while pre-built `.app` bundles can be added and launched directly.
+
+![SuperTuxKart 1.5 running at 83.9 fps on Adreno 643L](images/software-pac-supertuxkart.jpg)
+
+![Steam for macOS (native ARM64) on Adreno 643L](images/software-pac-steam.jpg)
+
+![NxNative macOS GUI running on Adreno 643L](images/software-pac-nxnative.jpg)
 
 ## Setup
 
